@@ -357,3 +357,28 @@ def test_retry_delay_grows_and_is_capped():
 def test_retry_delay_survives_thousands_of_failures():
     """База недоступна много часов: раньше 2**failures переполнял float и ронял поток записи."""
     assert retry_delay(2.0, 5000) == 30.0
+
+
+def test_spool_replays_committed_rows_after_restart(tmp_path):
+    cfg = ClickHouseConfig(create_schema=False, batch_size=1, max_buffer_rows=1)
+    path = tmp_path / "queue.sqlite3"
+    client = FakeClient()
+    client.fail_inserts = True
+    track = make_track()
+    event = event_row(CAMERA, SESSION, track, "lost", track.last_seen)
+    summary = track_row(CAMERA, SESSION, track, "gap")
+    sink = ClickHouseSink(cfg, client_factory=lambda _: client, spool_path=path)
+    sink.add_many([(EVENTS, event), (TRACKS, summary)])
+    assert sink.pending() == 2
+    assert not sink.flush()
+
+    client.fail_inserts = False
+    restarted = ClickHouseSink(cfg, client_factory=lambda _: client, spool_path=path)
+    assert restarted.flush()
+    assert [(table, rows) for table, rows, _, _ in client.inserts] == [
+        (EVENTS, [event]),
+        (TRACKS, [summary]),
+    ]
+    assert restarted.pending() == 0
+    assert restarted.flush()
+    assert len(client.inserts) == 2

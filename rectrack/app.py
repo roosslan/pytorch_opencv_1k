@@ -3,6 +3,7 @@
 import argparse
 import importlib.metadata
 import logging
+import sqlite3
 import sys
 import time
 import uuid
@@ -206,7 +207,11 @@ def run(config: Config, headless: bool) -> int:
 
     sink = None
     if ch.enabled:
-        sink = storage.ClickHouseSink(ch)
+        try:
+            sink = storage.ClickHouseSink(ch, spool_path=Path(ch.spool_path))
+        except (OSError, sqlite3.Error) as exc:
+            log.error("Не удалось открыть дисковую очередь ClickHouse: %s", exc)
+            return 1
         sink.start()
         log.info("ClickHouse: %s:%s, база '%s'", ch.host, ch.port, ch.database)
     else:
@@ -255,7 +260,7 @@ def run(config: Config, headless: bool) -> int:
         if headless:
             run_headless()
         else:
-            run_viewer(reader, registry)
+            run_viewer(reader, worker)
     except KeyboardInterrupt:
         pass
     finally:
@@ -282,35 +287,24 @@ def run_headless() -> None:
         time.sleep(1.0)
 
 
-def run_viewer(reader: LatestFrameReader, registry: TrackRegistry) -> None:
-    """Режим с окном: показывает свежие кадры с камеры с нарисованными целями (рамки, номера,
-    «хвосты» траекторий). Рисует на копии кадра, потому что тот же кадр в это время читает
-    поток детекции. Если новых кадров нет дольше NO_SIGNAL_AFTER_SEC секунд, поверх последнего
-    кадра пишется красное «NO SIGNAL». Выходит по клавише q или когда окно закрыто крестиком;
-    при выходе закрывает все окна OpenCV.
-
-    Args:
-        reader: источник кадров: из него берутся самый свежий кадр и время его получения.
-        registry: реестр целей: из него берётся текущее состояние целей для рисования.
-
-    Returns:
-        None, когда пользователь закрыл окно или нажал q.
-    """
+def run_viewer(reader: LatestFrameReader, worker: TrackingWorker) -> None:
+    """Рисует рамки на обработанном кадре, а потерю сигнала определяет по камере."""
     import cv2
 
     last_seq = 0
     try:
         while True:
-            frame = reader.wait_for_new(last_seq, timeout=0.1) or reader.latest()
-            if frame is None:
+            latest = reader.wait_for_new(last_seq, timeout=0.03) or reader.latest()
+            if latest is None:
                 if cv2.waitKey(30) & 0xFF == ord("q"):
                     break
                 continue
-            last_seq = frame.seq
-            # кадр читает и поток сопровождения, поэтому рисуем на копии
+            last_seq = latest.seq
+            preview = worker.latest_preview()
+            frame, views = preview if preview is not None else (latest, [])
             canvas = frame.image.copy()
-            draw_tracks(canvas, registry.views())
-            if time.monotonic() - frame.timestamp > NO_SIGNAL_AFTER_SEC:
+            draw_tracks(canvas, views)
+            if time.monotonic() - latest.timestamp > NO_SIGNAL_AFTER_SEC:
                 cv2.putText(
                     canvas, "NO SIGNAL", (20, 50), cv2.FONT_HERSHEY_DUPLEX, 1.4, (0, 0, 255), 2
                 )

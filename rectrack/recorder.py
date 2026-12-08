@@ -68,8 +68,8 @@ class TargetRecorder:
             views: все цели на этом кадре, чтобы нарисовать их на снимке.
         """
         if self._snapshots is not None and frame is not None:
-            image = self._annotate(frame, views) if self._annotate else frame
             try:
+                image = self._annotate(frame, views) if self._annotate else frame
                 path = self._snapshots.save(
                     image, self._snapshot_time(track), track.class_name, track.track_id
                 )
@@ -135,7 +135,7 @@ class TargetRecorder:
             reason,
         )
         if self._sink is not None:
-            self._sink.add(
-                EVENTS, event_row(self._camera, self._session_id, track, "lost", track.last_seen)
-            )
-            self._sink.add(TRACKS, track_row(self._camera, self._session_id, track, reason))
+            self._sink.add_many([
+                (EVENTS, event_row(self._camera, self._session_id, track, "lost", track.last_seen)),
+                (TRACKS, track_row(self._camera, self._session_id, track, reason)),
+            ])

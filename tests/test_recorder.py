@@ -18,6 +18,9 @@ class FakeSink:
     def add(self, table, row):
         self.rows.append((table, row))
 
+    def add_many(self, rows):
+        self.rows.extend(rows)
+
 
 class FakeSnapshots:
     def __init__(self, fail=False):

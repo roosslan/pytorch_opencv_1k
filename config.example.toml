@@ -43,5 +43,6 @@ secure = false                # true: подключаться по HTTPS
 create_schema = true          # при старте создать базу и таблицы, если их нет
 batch_size = 500              # писать, когда накопилось столько строк...
 flush_interval_sec = 2.0      # ...или когда прошло столько секунд
-max_buffer_rows = 100000      # если база недоступна, копим не больше стольких строк
+max_buffer_rows = 100000      # лимит точек траекторий в памяти
+spool_path = "data/clickhouse-spool.sqlite3"  # дисковая очередь событий и итогов
 connect_timeout_sec = 5.0
