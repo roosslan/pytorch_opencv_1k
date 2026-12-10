@@ -84,6 +84,7 @@ class ClickHouseConfig:
     flush_interval_sec: float = 2.0  # ...или когда прошло столько секунд
     max_buffer_rows: int = 100_000  # если ClickHouse недоступен, копим не больше стольких строк
     connect_timeout_sec: float = 5.0
+    spool_path: str = "data/clickhouse-spool.sqlite3"
 
 
 @dataclass(frozen=True)
@@ -307,6 +308,7 @@ def _validate(config: Config) -> None:
     _require(trk.reset_gap_sec > 0, "[tracking] reset_gap_sec должен быть > 0")
     _require(trk.stats_interval_sec >= 0, "[tracking] stats_interval_sec должен быть >= 0")
 
+    _require(bool(ch.spool_path.strip()), "[clickhouse] spool_path не должен быть пустым")
     _require(bool(snap.directory), "[snapshots] directory не должен быть пустым")
 
     _require(bool(ch.host), "[clickhouse] host не должен быть пустым")

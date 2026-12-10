@@ -31,11 +31,14 @@
 1. **Чтение камеры** хранит только самый свежий кадр. Буфер декодера не копится, задержка не растёт.
 2. **Сопровождение** берёт свежий кадр, прогоняет его через YOLOv8 + ByteTrack и передаёт результат
    реестру целей, а тот вызывает снимок и запись.
-3. **Запись в ClickHouse** копит строки в памяти и отправляет пачками. Если база недоступна, строки
-   ждут в буфере (не больше `max_buffer_rows`), а сопровождение продолжает работать как ни в чём не бывало.
+3. **Запись в ClickHouse** отправляет строки пачками. События и итоги сначала сохраняются
+   в SQLite (`[clickhouse] spool_path`, по умолчанию `data/clickhouse-spool.sqlite3` относительно
+   рабочей директории). После перезапуска накопившиеся строки отправляются в ту же БД.
+   Очередь растёт во время простоя базы и требует свободного места на диске. Точки траекторий
+   хранятся в памяти, до `max_buffer_rows`.
 
-Окно с видео (если не указан `--headless`) рисует рамки, номера и «хвосты» траекторий в главном потоке.
-Захваченные цели обведены толстой рамкой, ещё не подтверждённые тонкой.
+Окно показывает последний обработанный кадр и рамки, вычисленные для него. Если поток
+перестаёт отдавать кадры дольше `reset_gap_sec`, открытые треки закрываются с причиной `gap`.
 
 ## Установка
 
@@ -56,8 +59,8 @@ venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-По умолчанию ставится PyTorch для CPU. Этого достаточно: модель `yolov8n` на современном
-процессоре обрабатывает кадр примерно за 30-50 мс (около 25 кадров/с).
+По умолчанию ставится PyTorch для CPU. Скорость зависит от процессора и `model.imgsz`.
+Фактическая частота обработки и время на кадр выводятся в журнал.
 
 ### Видеокарта Nvidia (необязательно)
 
@@ -178,21 +181,27 @@ python main.py --init-db
 Примеры запросов:
 
 ```sql
--- сколько людей было захвачено по дням
+-- сколько завершённых треков людей было подтверждено по дням
 SELECT toDate(captured_at) AS day, count() AS targets
-FROM rec.tracks WHERE class_name = 'person' GROUP BY day ORDER BY day;
+FROM rec.tracks FINAL WHERE class_name = 'person' GROUP BY day ORDER BY day;
 
 -- кто дольше всего был в кадре сегодня
 SELECT camera, track_id, duration_sec, snapshot
-FROM rec.tracks WHERE toDate(captured_at) = today() ORDER BY duration_sec DESC LIMIT 10;
+FROM rec.tracks FINAL WHERE toDate(captured_at) = today() ORDER BY duration_sec DESC LIMIT 10;
 
 -- траектория одной цели
 SELECT ts, (x1 + x2) / 2 AS cx, (y1 + y2) / 2 AS cy
-FROM rec.track_points WHERE track_uid = '...' ORDER BY ts;
+FROM rec.track_points FINAL WHERE track_uid = '...' ORDER BY ts;
 
--- сколько целей находилось в кадре в течение каждого часа
-SELECT toStartOfHour(captured_at) AS hour, count() FROM rec.tracks GROUP BY hour ORDER BY hour;
+-- сколько завершённых треков пересекали каждый час после подтверждения
+SELECT addHours(toStartOfHour(captured_at), hour_offset) AS hour, count() AS targets
+FROM rec.tracks FINAL
+ARRAY JOIN range(toUInt64(greatest(0, dateDiff('hour', captured_at, last_seen) + 1))) AS hour_offset
+GROUP BY hour ORDER BY hour;
 ```
+
+Последний запрос использует интервал от подтверждения до последнего наблюдения.
+Короткие пропуски в пределах одного трека входят в этот интервал.
 
 ## Снимки
 

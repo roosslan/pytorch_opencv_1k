@@ -1,5 +1,6 @@
 """Запись в ClickHouse: буфер, пакетная вставка, переживание недоступной базы."""
 
+import json
 import logging
 import threading
 import time
@@ -12,6 +13,7 @@ from typing import Any
 
 from rectrack.config import ClickHouseConfig
 from rectrack.detector import Observation
+from rectrack.spool import ClickHouseSpool
 from rectrack.tracks import Track
 
 log = logging.getLogger(__name__)
@@ -230,25 +232,25 @@ def recent_events(client: Any, database: str, count: int) -> list[Any]:
     """
     result = client.query(
         "SELECT ts, event, camera, class_name, track_id, duration_sec, snapshot "
-        f"FROM {database}.events ORDER BY ts DESC LIMIT {{n:UInt32}}",
+        f"FROM {database}.events FINAL ORDER BY ts DESC LIMIT {{n:UInt32}}",
         parameters={"n": count},
     )
     return list(result.result_rows)
 
 
 class ClickHouseSink:
-    """Копит строки в памяти и пишет их пачками в фоновом потоке.
+    """Пишет строки пачками в фоновом потоке.
 
-    Если ClickHouse недоступен, строки остаются в буфере и отправляются, когда база вернётся.
-    Буфер ограничен `max_buffer_rows`: при переполнении выбрасываются самые старые точки
-    траекторий, затем итоги целей, затем события. Из-за недоступной базы сопровождение
-    никогда не тормозит и не падает."""
+    Если задан spool_path, события и итоги сохраняются на диске до подтверждения
+    вставки. Лимит max_buffer_rows применяется к строкам, хранящимся в памяти.
+    """
 
     def __init__(
         self,
         cfg: ClickHouseConfig,
         client_factory: ClientFactory | None = None,
         clock: Callable[[], float] = time.monotonic,
+        spool_path: Path | None = None,
     ):
         """Создаёт буфер записи в ClickHouse. Ни подключения, ни фонового потока здесь ещё нет:
         поток запускает start(), а подключение происходит при первой записи.
@@ -258,10 +260,12 @@ class ClickHouseSink:
                 буфера, создавать ли схему.
             client_factory: функция (настройки) -> клиент ClickHouse; None - настоящий клиент
                 clickhouse-connect (default_client_factory). В тестах подменяется.
-            clock: монотонные часы для пауз между повторами и для частоты предупреждений о
-                переполнении; по умолчанию time.monotonic.
+            clock: монотонные часы для пауз между повторами и предупреждений о переполнении.
+            spool_path: путь к SQLite для событий и итогов. None оставляет буфер в памяти.
         """
         self._cfg = cfg
+        destination = json.dumps([cfg.host, cfg.port, cfg.secure, cfg.database])
+        self._spool = ClickHouseSpool(spool_path, destination) if spool_path is not None else None
         # выбирается в момент вызова, чтобы default_client_factory можно было подменить
         self._client_factory = client_factory or default_client_factory
         self._clock = clock
@@ -300,8 +304,8 @@ class ClickHouseSink:
             timeout = send_receive_timeout(self._cfg) + self._cfg.connect_timeout_sec
         if self._thread.is_alive():
             self._thread.join(timeout)
-        if not self.flush():
-            log.error("В ClickHouse не записаны %d строк: база недоступна", self.pending())
+        if self._thread.is_alive() or not self.flush():
+            log.error("В ClickHouse остались неотправленные строки")
 
     def add(self, table: str, row: list[Any]) -> None:
         """Кладёт строку в буфер таблицы. Сама запись в базу происходит позже в фоновом потоке:
@@ -314,8 +318,22 @@ class ClickHouseSink:
             table: имя таблицы: EVENTS, TRACKS или POINTS.
             row: значения колонок в порядке COLUMNS[table] (см. event_row, track_row, point_row).
         """
+        self.add_many([(table, row)])
+
+    def add_many(self, rows: list[tuple[str, list[Any]]]) -> None:
+        """Сохраняет связанные события и итоги одной транзакцией."""
+        for table, _ in rows:
+            if table not in COLUMNS:
+                raise KeyError(table)
+        if self._spool is not None:
+            durable = [(table, row) for table, row in rows if table != POINTS]
+            if durable:
+                self._spool.add(durable)
+                self._wake.set()
+            rows = [(table, row) for table, row in rows if table == POINTS]
         with self._lock:
-            self._buffers[table].append(row)
+            for table, row in rows:
+                self._buffers[table].append(row)
             self._trim()
             full = self._pending() >= self._cfg.batch_size
         if full:
@@ -328,7 +346,8 @@ class ClickHouseSink:
             число строк в буфере.
         """
         with self._lock:
-            return self._pending()
+            buffered = self._pending()
+        return buffered + (self._spool.pending() if self._spool is not None else 0)
 
     def flush(self) -> bool:
         """Записывает в базу всё накопленное прямо сейчас. Одновременно идёт только одна запись:
@@ -356,19 +375,16 @@ class ClickHouseSink:
             remaining = {table: list(rows) for table, rows in self._buffers.items() if rows}
             for buffer in self._buffers.values():
                 buffer.clear()
-        if not remaining:
-            return True
-
         try:
-            client = self._connect()
+            if self._spool is not None:
+                watermark = self._spool.watermark()
+                while batches := self._spool.batch(watermark, self._cfg.batch_size, COLUMNS):
+                    for table, (ids, rows) in batches.items():
+                        self._insert(table, rows)
+                        self._spool.acknowledge(ids)
             for table in list(remaining):
-                client.insert(
-                    table,
-                    remaining[table],
-                    column_names=COLUMNS[table],
-                    database=self._cfg.database,
-                )
-                del remaining[table]  # эта таблица записана
+                self._insert(table, remaining[table])
+                del remaining[table]
         except Exception as exc:
             self._client = None  # в следующий раз подключимся заново
             self._failures += 1
@@ -381,6 +397,11 @@ class ClickHouseSink:
             log.info("Связь с ClickHouse восстановлена")
         self._failures = 0
         return True
+
+    def _insert(self, table: str, rows: list[list[Any]]) -> None:
+        self._connect().insert(
+            table, rows, column_names=COLUMNS[table], database=self._cfg.database
+        )
 
     # Внутреннее -------------------------------------------------------------------------
 

@@ -166,7 +166,7 @@ class TrackRegistry:
 
     def update(
         self, observations: list[Observation], frame: Any = None, now: float | None = None
-    ) -> None:
+    ) -> list[TrackView]:
         """Учитывает результат детектора для одного кадра:
           - новую цель заводит, у известной обновляет рамку, траекторию и статистику;
           - цель, видимая confirm_hits кадров подряд, становится захваченной (on_captured);
@@ -189,6 +189,12 @@ class TrackRegistry:
             current = self._clock()
             now = current if now is None else now
             wall = self._wall_clock() - (current - now)
+            for track_id, track in list(self._tracks.items()):
+                if now - track.last_mono > self._lost_timeout:
+                    del self._tracks[track_id]
+                    # Цель, так и не дошедшая до захвата, исчезает молча: это была ложная тревога.
+                    if track.captured:
+                        pending.append((self._on_lost, (track, "lost")))
             seen = set()
             for obs in observations:
                 seen.add(obs.track_id)
@@ -210,16 +216,12 @@ class TrackRegistry:
                     track.last_point_at = wall
                     pending.append((self._on_point, (track, obs, wall)))
 
-            for track_id, track in list(self._tracks.items()):
-                if track_id not in seen:
-                    track.streak = 0  # подтверждение требует кадров подряд
-                if now - track.last_mono > self._lost_timeout:
-                    del self._tracks[track_id]
-                    # Цель, так и не дошедшая до захвата, исчезает молча: это была ложная тревога.
-                    if track.captured:
-                        pending.append((self._on_lost, (track, "lost")))
+            for track_id in self._tracks.keys() - seen:
+                self._tracks[track_id].streak = 0
+            views = self._views(now, observations)
         for callback, args in pending:
             self._notify(callback, *args)
+        return views
 
     def close_all(self, reason: str) -> None:
         """Завершает сопровождение всех целей сразу и очищает реестр. Для каждой захваченной цели

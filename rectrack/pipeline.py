@@ -6,9 +6,9 @@ import time
 from collections.abc import Callable
 from typing import Any, Protocol
 
-from rectrack.capture import LatestFrameReader
+from rectrack.capture import Frame, LatestFrameReader
 from rectrack.detector import Observation
-from rectrack.tracks import TrackRegistry
+from rectrack.tracks import TrackRegistry, TrackView
 
 log = logging.getLogger(__name__)
 
@@ -47,9 +47,8 @@ class TrackingWorker:
             reader: источник кадров; обработчик всегда берёт самый свежий кадр.
             detector: детектор с трекером (YoloTracker или заглушка в тестах).
             registry: реестр целей, которому передаётся результат каждого кадра.
-            reset_gap: если между обработанными кадрами прошло больше стольких секунд (поток
-                пропадал), все цели закрываются с причиной 'gap', а трекер сбрасывается; по
-                умолчанию 5 с.
+            reset_gap: если камера не выдавала новых кадров дольше этого времени, цели
+                закрываются с причиной 'gap', а трекер сбрасывается; по умолчанию 5 с.
             stats_interval: как часто (в секундах) писать в журнал статистику: кадры в секунду,
                 время обработки кадра, число сопровождаемых целей; 0 - не писать.
             clock: монотонные часы для замера пауз и статистики; по умолчанию time.monotonic, в
@@ -61,6 +60,7 @@ class TrackingWorker:
         self._reset_gap = reset_gap
         self._stats_interval = stats_interval
         self._clock = clock
+        self._preview: tuple[Frame, list[TrackView]] | None = None
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="tracking", daemon=True)
 
@@ -81,33 +81,27 @@ class TrackingWorker:
         self._stop.set()
         self._thread.join(timeout)
 
+    def latest_preview(self) -> tuple[Frame, list[TrackView]] | None:
+        """Последний обработанный кадр и рамки, вычисленные для него."""
+        return self._preview
+
     def _run(self) -> None:
-        """Тело фонового потока обработки. В цикле:
-          1. ждёт новый кадр (не дольше 0,5 с, чтобы вовремя заметить stop());
-          2. если с прошлого обработанного кадра прошло больше reset_gap секунд, закрывает
-             все цели с причиной 'gap' и сбрасывает трекер;
-          3. прогоняет кадр через детектор; при ошибке пишет её в журнал, ждёт 1 с и берёт
-             следующий кадр;
-          4. передаёт результат в реестр целей с временем получения кадра, а не временем конца
-             обработки, чтобы метки в базе не запаздывали на время работы нейросети;
-          5. раз в stats_interval секунд пишет статистику в журнал.
-        Работает, пока не вызван stop().
-        """
         last_seq = 0
-        last_done: float | None = None
+        last_frame_at: float | None = None
         frames, busy, stats_since = 0, 0.0, self._clock()
         while not self._stop.is_set():
             frame = self._reader.wait_for_new(last_seq, timeout=0.5)
+            frame_at = frame.timestamp if frame is not None else self._clock()
+            if last_frame_at is not None and frame_at - last_frame_at > self._reset_gap:
+                log.info("Разрыв в потоке больше %.1f с: сбрасываю трекер", self._reset_gap)
+                self._registry.close_all("gap")
+                self._detector.reset()
+                self._preview = None
+                last_frame_at = None
             if frame is None:
                 continue
             last_seq = frame.seq
-
-            if last_done is not None and self._clock() - last_done > self._reset_gap:
-                # Поток пропадал: трекер считает кадры, а не время, и мог бы принять новых
-                # людей за давно ушедших. Начинаем сопровождение с чистого листа.
-                log.info("Разрыв в потоке больше %.0f с: сбрасываю трекер", self._reset_gap)
-                self._registry.close_all("gap")
-                self._detector.reset()
+            last_frame_at = frame.timestamp
 
             started = self._clock()
             try:
@@ -117,7 +111,10 @@ class TrackingWorker:
                 self._stop.wait(1.0)
                 continue
             # время кадра, а не конца обработки: метки в базе не запаздывают на время нейросети
-            self._registry.update(observations, frame.image, now=frame.timestamp)
+            if self._stop.is_set():
+                break
+            views = self._registry.update(observations, frame.image, now=frame.timestamp)
+            self._preview = frame, views
             last_done = self._clock()
 
             frames += 1
